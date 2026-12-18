@@ -1,37 +1,104 @@
-name: extract
+name: build-zip
 on:
   workflow_dispatch:
+  push:
+    paths: ["*.zip"]
 
-permissions:
-  contents: write
+env:
+  LOGS: ${{ github.workspace }}/logs
 
 jobs:
-  extract:
+  apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
-        with:
-          token: ${{ secrets.PAT }}
 
       - name: Ekstrak zip
         run: |
-          set -e
-          Z=$(ls -t ./*.zip 2>/dev/null | head -1)
-          [ -n "$Z" ] || { echo "ERR: tidak ada file .zip di root repo"; ls -la; exit 1; }
-          echo "zip: $Z"
-          rm -rf /tmp/x && mkdir /tmp/x && unzip -q "$Z" -d /tmp/x
-          R=/tmp/x
-          if [ "$(ls -A /tmp/x | wc -l)" = 1 ] && [ -d "/tmp/x/$(ls /tmp/x)" ]; then R="/tmp/x/$(ls /tmp/x)"; fi
-          [ -f "$R/settings.gradle.kts" ] || { echo "ERR: settings.gradle.kts tidak ada di zip"; find /tmp/x | head -30; exit 1; }
-          cp -a "$R"/. .
-          rm -f "$Z"
-          echo "== hasil =="; ls -a
+          mkdir -p "$LOGS"
+          {
+            Z=$(ls -t ./*.zip 2>/dev/null | head -1)
+            [ -n "$Z" ] || { echo "E51: tidak ada file .zip di root repo"; ls -la; exit 1; }
+            echo "zip: $Z"
+            rm -rf src && mkdir src && unzip -q "$Z" -d src
+            f=$(find src -name settings.gradle.kts | head -1)
+            [ -n "$f" ] || { echo "E51: settings.gradle.kts tidak ada di zip"; find src | head -30; exit 1; }
+            d=$(dirname "$f"); echo "PROJECT_DIR=$d" >> "$GITHUB_ENV"
+            echo "project: $d"
+            for x in app/src/main/cpp/alsad.c app/build.gradle.kts app/src/main/AndroidManifest.xml \
+                     app/src/main/java/id/alsamgr/MainActivity.kt app/src/main/java/id/alsamgr/Alsa.kt; do
+              [ -f "$d/$x" ] && echo "ada    $x" || { echo "E51: HILANG $x"; miss=1; }
+            done
+            [ -z "${miss:-}" ] || exit 1
+          } 2>&1 | tee "$LOGS/layout.log"
 
-      - name: Commit dan push
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 17 }
+
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: "platforms;android-34 build-tools;34.0.0"
+
+      - uses: gradle/actions/setup-gradle@v6
+        with: { gradle-version: "8.7" }
+
+      - name: Info lingkungan
         run: |
-          git config user.name "extract-bot"
-          git config user.email "bot@users.noreply.github.com"
-          git add -A
-          git diff --cached --quiet && { echo "tidak ada perubahan"; exit 0; }
-          git commit -m "extract project dari zip"
-          git push
+          {
+            echo "java:   $(java -version 2>&1 | head -1)"
+            echo "gradle: $(gradle --version | grep ^Gradle)"
+            echo "ANDROID_HOME=$ANDROID_HOME"
+            echo "NDK: ${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-<none>}}"
+          } 2>&1 | tee "$LOGS/env.log"
+
+      - name: Kompilasi daemon (NDK clang)
+        run: |
+          set -o pipefail
+          cd "$PROJECT_DIR"
+          {
+            NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+            [ -d "$NDK" ] || NDK="$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | head -1)"
+            [ -d "$NDK" ] || { echo "E02: NDK tidak ditemukan"; exit 2; }
+            CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+            [ -x "$CC" ] || { echo "E02: compiler tidak ada: $CC"; exit 2; }
+            echo "NDK=$NDK"; "$CC" --version | head -1
+            OUT=app/src/main/jniLibs/arm64-v8a/libalsad.so
+            mkdir -p "$(dirname "$OUT")"
+            "$CC" -O2 -Wall -pie -fPIE -o "$OUT" app/src/main/cpp/alsad.c
+            ls -l "$OUT"
+          } 2>&1 | tee "$LOGS/daemon.log"
+
+      - name: Build APK
+        run: |
+          set -o pipefail
+          cd "$PROJECT_DIR"
+          gradle :app:assembleDebug --stacktrace --warning-mode all 2>&1 | tee "$LOGS/gradle.log"
+
+      - name: Verifikasi APK memuat daemon
+        run: |
+          set -o pipefail
+          cd "$PROJECT_DIR"
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          { ls -l "$APK"; unzip -l "$APK" | grep -E "lib/.*/libalsad.so" \
+              || { echo "E50: libalsad.so tidak ada di APK"; exit 1; }; echo "libalsad.so OK"; } 2>&1 | tee "$LOGS/apk.log"
+
+      - name: Diagnosa error
+        if: failure()
+        run: |
+          S="$PROJECT_DIR/.github/scripts/diagnose.sh"
+          if [ -f "$S" ]; then bash "$S" "$LOGS"/*.log
+          else
+            { echo "### ❌ Build gagal"; echo '```'
+              grep -hE "E[0-9]{2}:|error|Error|FAILED|What went wrong|No such file" "$LOGS"/*.log | head -40; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Unggah log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with: { name: build-logs, path: logs/, if-no-files-found: ignore }
+
+      - name: Unggah APK
+        if: success()
+        uses: actions/upload-artifact@v6
+        with: { name: AlsaMgr-debug, path: "${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk" }
